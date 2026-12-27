@@ -48,6 +48,18 @@ const firebaseConfig={
   appId:"1:1015642238456:web:618e50b6641dcf7e9c7a0d"
 };
 let DATA=null;
+const TERMS_FROM='2026-12';
+const nextMonth=m=>{const[y,n]=m.split('-').map(Number);return n===12?(y+1)+'-01':y+'-'+String(n+1).padStart(2,'0')};
+// how month m went: interest is waived by $50 paid in total, or a balance brought down $20 (payments minus new charges)
+function monthCheck(rows,m){
+  const L=rows.filter(t=>!t.void), add=a=>a.reduce((x,t)=>x+t.amt,0);
+  const paid=add(L.filter(t=>t.type==='repay'&&t.date.slice(0,7)===m));
+  const charged=add(L.filter(t=>t.type==='debt'&&t.date.slice(0,7)===m&&!/interest/i.test(t.what||'')));
+  const upTo=L.filter(t=>t.date.slice(0,7)<=m), owes=add(upTo.filter(t=>t.type==='debt'))-add(upTo.filter(t=>t.type==='repay'));
+  const met=paid>=5000||paid-charged>=2000;
+  return{paid,net:paid-charged,owes,met,fee:met||owes<=0?0:Math.round(owes*.05)};
+}
+
 const money=c=>(c<0?'-':'')+'$'+(Math.abs(c)/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const day=d=>new Date(d+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
@@ -71,6 +83,19 @@ function charges(){
 const payments=()=>DATA.rows.filter(r=>r.type==='repay').sort(newest).map(r=>`<div class="line ${r.void?'void':''}"><span class="mid">${esc(r.what||METHOD[r.method]+' payment')}${tags(r)}<span class="sub">${day(r.date)} · ${METHOD[r.method]}</span>${notes(r)}</span><span class="v green">-${money(r.amt)}</span></div>`).join('')||'<p class="sub">No payments yet.</p>';
 const bars=(title,pairs)=>{const top=Math.max(1,...pairs.map(p=>p[1]));return`<section class="panel"><h2>${title}</h2>${pairs.map(([n,v])=>`<div class="row"><span>${esc(n)}</span><span>${money(v)}</span><span class="bar"><i style="width:${v/top*100}%"></i></span></div>`).join('')}</section>`};
 const by=(list,key)=>Object.entries(list.reduce((o,r)=>(o[key(r)]=(o[key(r)]||0)+r.amt,o),{})).sort((a,b)=>b[1]-a[1]);
+function terms(){
+  const now=new Date(), m=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0');
+  const start=m<TERMS_FROM?TERMS_FROM:m, c=monthCheck(DATA.rows,start), name=new Date(start+'-15T12:00:00').toLocaleDateString('en-US',{month:'long'});
+  const goal=(label,have,need)=>`<div class="row"><span>${label}</span><span>${money(have)} of ${money(need)}</span><span class="bar"><i style="width:${Math.max(0,Math.min(100,have/need*100))}%"></i></span></div>`;
+  return`<section class="panel"><h2>${name} so far</h2>
+   <p class="${c.met?'green':''}"><b>${c.met?'Terms met. No interest for '+name+'.':c.fee?money(c.fee)+' interest if nothing changes':'Nothing owed, so no interest'}</b></p>
+   ${goal('Total paid',c.paid,5000)}${goal('Balance brought down',c.net,2000)}<p class="sub" style="margin-top:12px">You only need to meet one of the two.</p></section>
+  <section class="panel"><h2>Terms</h2><p>On the 1st of each month, <b>5% interest</b> is added to what you still owed at the end of the month before.</p>
+   <p style="margin-top:10px">No interest is added if, during that month, you did <b>either</b> of these:</p>
+   <ul style="margin:10px 0 0 18px;line-height:1.6"><li>Paid at least <b>$50.00</b> in total (cash, virtual and chore credit all count)</li><li>Brought your balance down by at least <b>$20.00</b> (what you paid minus new charges)</li></ul>
+   <p class="sub" style="margin-top:12px">Example: if you still owed $100.00 and met neither, $5.00 is added.</p>
+   <p class="sub" style="margin-top:8px">These terms start with December 2026.</p></section>`;
+}
 function render(){
   const live=DATA.rows.filter(r=>!r.void);
   debts=live.filter(r=>r.type==='debt');paid=live.filter(r=>r.type==='repay');
@@ -79,8 +104,8 @@ function render(){
   document.getElementById('app').innerHTML=`
   <div class="hero"><small>${owes<0?'You’re ahead by':'You owe'}</small><div class="big">${money(Math.abs(owes))}</div><div class="meter"><i style="width:${pct}%"></i></div><div class="between"><small>${pct.toFixed(1)}% paid off</small><small>Updated ${day(DATA.updated)}</small></div></div>
   <div class="stats"><div class="stat"><span class="sub">Total charged</span><b>${money(charged)}</b></div><div class="stat"><span class="sub">Total paid</span><b class="green">${money(back)}</b></div></div>
-  <div class="seg">${[['debt','Charges'],['pay','Payments'],['sum','Breakdown']].map(([k,n])=>`<button data-t="${k}" class="${tab===k?'on':''}">${n}</button>`).join('')}</div>
-  ${tab==='sum'?bars('Where it came from',by(debts,r=>r.what))+bars('How you’ve paid',by(paid,r=>METHOD[r.method])):`<section class="panel">${tab==='debt'?charges():payments()}</section>`}`;
+  <div class="seg">${[['debt','Charges'],['pay','Payments'],['sum','Breakdown'],['terms','Terms']].map(([k,n])=>`<button data-t="${k}" class="${tab===k?'on':''}">${n}</button>`).join('')}</div>
+  ${tab==='terms'?terms():tab==='sum'?bars('Where it came from',by(debts,r=>r.what))+bars('How you’ve paid',by(paid,r=>METHOD[r.method])):`<section class="panel">${tab==='debt'?charges():payments()}</section>`}`;
 }
 document.addEventListener('click',e=>{const b=e.target.closest('[data-t]');if(b){tab=b.dataset.t;render()}});
 const say=m=>{document.getElementById('app').innerHTML=`<section class="panel"><p class="sub">${m}</p></section>`};

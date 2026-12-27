@@ -473,7 +473,32 @@ function checkPage(){
 }
 
 /* ---------- Gustavo ---------- */
-const METHOD={cash:'Cash',virtual:'Virtual',credit:'Credit'}, AUTO={cash:'chk',virtual:'cash'};
+const METHOD={cash:'Cash',virtual:'Virtual',credit:'Credit'}, AUTO={cash:'chk',virtual:''};
+const TERMS_FROM='2026-12';
+const nextMonth=m=>{const[y,n]=m.split('-').map(Number);return n===12?(y+1)+'-01':y+'-'+String(n+1).padStart(2,'0')};
+// how month m went: interest is waived by $50 paid in total, or a balance brought down $20 (payments minus new charges)
+function monthCheck(rows,m){
+  const L=rows.filter(t=>!t.void), add=a=>a.reduce((x,t)=>x+t.amt,0);
+  const paid=add(L.filter(t=>t.type==='repay'&&t.date.slice(0,7)===m));
+  const charged=add(L.filter(t=>t.type==='debt'&&t.date.slice(0,7)===m&&!/interest/i.test(t.what||'')));
+  const upTo=L.filter(t=>t.date.slice(0,7)<=m), owes=add(upTo.filter(t=>t.type==='debt'))-add(upTo.filter(t=>t.type==='repay'));
+  const met=paid>=5000||paid-charged>=2000;
+  return{paid,net:paid-charged,owes,met,fee:met||owes<=0?0:Math.round(owes*.05)};
+}
+// adds last month's interest; follows late-logged payments until you amend or void the entry yourself
+function accrue(){
+  let changed=false;
+  for(let m=TERMS_FROM;m<today().slice(0,7);m=nextMonth(m)){
+    const id=500000000+Number(m.replace('-','')), {fee}=monthCheck(S.tx.filter(t=>t.gus),m), x=S.tx.find(t=>t.id===id);
+    if(!x){
+      if(fee){S.tx.push({id,date:nextMonth(m)+'-01',type:'debt',gus:true,amt:fee,what:nice(m+'-01',{month:'long'})+' interest (5%)',item:'',note:'',d:{}});changed=true}
+    }else if(!x.log&&(!x.void||x.void.auto)){
+      if(!fee&&!x.void){x.void={at:today(),note:'That month met the terms after all',auto:true};changed=true}
+      else if(fee&&(x.void||x.amt!==fee)){x.amt=fee;delete x.void;changed=true}
+    }
+  }
+  return changed;
+}
 const gusRows=()=>S.tx.filter(t=>t.gus);
 const gusTotals=()=>{const L=active().filter(t=>t.gus),of=k=>sum(L.filter(t=>t.type===k).map(t=>t.amt));return{charged:of('debt'),paid:of('repay'),owes:of('debt')-of('repay')}};
 const gusName=t=>t.type==='debt'?(t.what||'Debt'):(t.what||METHOD[t.method]+' payment');
@@ -484,16 +509,16 @@ function gusRow(t){
   <span class="v strike ${t.type==='repay'?'pos':''}">${t.type==='repay'?'-':''}${money(t.amt)}</span></button>${openId===t.id?editor(t):''}</div>`;
 }
 const methodSeg=(k,v)=>`<div class="seg" style="margin:0">${Object.entries(METHOD).map(([m,n])=>`<button data-a="${k}" data-v="${m}" class="${v===m?'on':''}">${n}</button>`).join('')}</div>`;
-const freshGus=()=>({mode:'repay',method:'cash',dep:true,acct:null,amt:'',what:'',item:'',date:today(),note:''});
+const freshGus=()=>({mode:'repay',method:'cash',acct:null,amt:'',what:'',item:'',date:today(),note:''});
 let gusShow='debt';
 function gusPage(){
   D.g=D.g||freshGus();const f=D.g,T=gusTotals(),pct=T.charged?clamp(T.paid/T.charged*100,0,100):0,pay=f.mode==='repay';
-  const acct=f.acct||AUTO[f.method];
+  const acct=f.acct??AUTO[f.method];
   const form=`<div class="seg">${[['repay','He paid'],['debt','Add debt']].map(([k,n])=>`<button data-a="gmode" data-v="${k}" class="${f.mode===k?'on':''}">${n}</button>`).join('')}</div>
    ${pay?methodSeg('gmethod',f.method):''}<div class="gap">${field('g.amt','',num,'amount')}</div>
    <div class="gap">${field('g.what',pay?(f.method==='credit'?'What did he do?':'What for?'):'Where / what')}</div>
    ${pay?'':`<div class="gap">${field('g.item','Items')}</div>`}
-   ${pay&&f.method!=='credit'?`<label class="check"><input type="checkbox" data-a="gdep" ${f.dep?'checked':''}>Auto deposit to ${full(acct)}</label>${f.dep?`<div class="gap">${pick('g.acct','Account',acct)}</div>`:''}`:''}
+   ${pay&&f.method!=='credit'?`<div class="gap"><label>Deposit to</label><select data-k="g.acct">${acct?'':'<option value="" selected disabled>Choose account</option>'}${options(acct)}<option value="none" ${acct==='none'?'selected':''}>Not deposited</option></select></div>`:''}
    <div class="two gap">${field('g.date','Date','type="date"')}${field('g.note','Note')}</div>
    <button class="main" data-a="gadd">${pay?'Log payment':'Add debt'}</button>`;
   const list=gusRows().filter(t=>t.type===gusShow).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
@@ -730,15 +755,14 @@ const ACT={
   },
   statsview:v=>{statsView=v;render()},
   gmode:v=>{D.g.mode=v;render()},
-  gmethod:v=>{D.g.method=v;D.g.acct=null;D.g.dep=true;render()},
-  gdep:()=>{D.g.dep=!D.g.dep;render()},
+  gmethod:v=>{D.g.method=v;D.g.acct=null;render()},
   gshow:v=>{gusShow=v;openId=null;voiding=false;render()},
   gadd:()=>{
     const f=D.g,amt=cents(f.amt),pay=f.mode==='repay';
     if(amt<=0)return toast('Enter an amount.');
     if(!pay&&!f.what.trim())return toast('Say what it was.');
     const t={type:f.mode,gus:true,date:f.date||today(),amt,what:f.what.trim(),note:f.note.trim(),d:{}};
-    if(pay){t.method=f.method;if(f.method!=='credit'&&f.dep)t.d={[f.acct||AUTO[f.method]]:amt}}else t.item=f.item.trim();
+    if(pay){t.method=f.method;if(f.method!=='credit'){const to=f.acct??AUTO[f.method];if(!to)return toast('Choose where it went.');if(to!=='none')t.d={[to]:amt}}}else t.item=f.item.trim();
     D.g={...freshGus(),mode:f.mode,method:f.method};gusShow=f.mode;add(t,pay?`Logged ${money(amt)} from Gustavo`:`Added ${money(amt)} to his tab`);
   },
   ammethod:v=>{D.am.method=v;D.am.acct=v==='credit'?'':AUTO[v];render()},
@@ -857,7 +881,7 @@ const db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:pe
 const settingsRef=doc(db,'app','settings'), shareRef=doc(db,'share','gustavo'), ownerRef=doc(db,'app','owner');
 const gate=m=>{$('#gate').hidden=false;$('#gatemsg').textContent=m};
 const bad=e=>{console.error(e);toast(e.code==='permission-denied'?'Firestore refused it. Check your rules.':'Could not sync.')};
-let ready=false, known=new Map(), knownSet={}, lastShare=null, stops=[];
+let ready=false, fresh=false, known=new Map(), knownSet={}, lastShare=null, stops=[];
 const clean=v=>JSON.parse(JSON.stringify(v));
 const settings=()=>{const{tx,seeded,gusSeeded,...rest}=S;return clean(rest)};
 // only what Gustavo should see: no account names or balances
@@ -873,6 +897,7 @@ function share(ops){
 }
 window.cloudPush=()=>{
   if(!ready)return;
+  if(fresh)accrue(); // only once the server's copy has been seen
   const ops=[], next=new Map();
   for(const t of S.tx){
     const id=String(t.id), j=stable(t);next.set(id,j);
@@ -906,7 +931,7 @@ function listen(){
     if(extra.length){extra.forEach(t=>known.set(String(t.id),stable(t)));commit(extra.map(t=>b=>b.set(doc(db,'tx',String(t.id)),clean(t))))}
     if(server){
       try{localStorage.setItem('wallet.synced','1')}catch(e){}
-      if(!confirmed){confirmed=true;const ops=[];share(ops);commit(ops)}
+      if(!confirmed){confirmed=fresh=true;if(accrue()){render();window.cloudPush()}else{const ops=[];share(ops);commit(ops)}}
     }
   };
   const fail=e=>{ready=false;console.error(e);gate(e.code==='permission-denied'?'This account can’t open this data. Publish the rules, then run seed.html.':'Could not reach Firestore.')};
@@ -917,7 +942,7 @@ function listen(){
 }
 
 onAuthStateChanged(auth,async user=>{
-  stops.forEach(f=>f());stops=[];ready=false;
+  stops.forEach(f=>f());stops=[];ready=false;fresh=false;
   if(!user){$('#fields').hidden=false;return gate('Sign in to open your money.')}
   window.cloudEmail=user.email;$('#fields').hidden=true;gate('Loading…');
   // the first account to sign in owns the database
