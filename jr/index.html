@@ -49,10 +49,18 @@ const firebaseConfig={
 };
 let DATA=null;
 const TERMS_FROM='2026-12';
+// special loans: weekly interest on the whole unpaid balance, kept apart from the regular tab
+const addDays=(d,n)=>new Date(Date.parse(d+'T00:00:00Z')+n*864e5).toISOString().slice(0,10);
+function loanInfo(rows,L,now){
+  const mine=rows.filter(t=>!t.void&&t.loanId===L.id), add=k=>mine.filter(t=>t.type===k).reduce((x,t)=>x+t.amt,0);
+  const interest=add('debt'), paid=add('repay'), left=L.amt+interest-paid;
+  let k=1; while(addDays(L.date,7*k)<=now)k++; k=Math.max(k,L.loan.grace+1);
+  return{interest,paid,left,next:addDays(L.date,7*k),fee:left>0?Math.round(left*L.loan.rate/100):0};
+}
 const nextMonth=m=>{const[y,n]=m.split('-').map(Number);return n===12?(y+1)+'-01':y+'-'+String(n+1).padStart(2,'0')};
 // how month m went: interest is waived by $50 paid in total, or a balance brought down $20 (payments minus new charges)
 function monthCheck(rows,m){
-  const L=rows.filter(t=>!t.void), add=a=>a.reduce((x,t)=>x+t.amt,0);
+  const L=rows.filter(t=>!t.void&&!t.loan&&!t.loanId), add=a=>a.reduce((x,t)=>x+t.amt,0);
   const paid=add(L.filter(t=>t.type==='repay'&&t.date.slice(0,7)===m));
   const charged=add(L.filter(t=>t.type==='debt'&&t.date.slice(0,7)===m&&!/interest/i.test(t.what||'')));
   const upTo=L.filter(t=>t.date.slice(0,7)<=m), owes=add(upTo.filter(t=>t.type==='debt'))-add(upTo.filter(t=>t.type==='repay'));
@@ -80,9 +88,17 @@ function charges(){
     return`<details><summary>${head}</summary><div class="items">${[...g].reverse().map(x=>`<div class="line ${x.void?'void':''}"><span class="mid">${esc(x.item||x.what)}${tags(x)}${notes(x)}</span><span class="v">${money(x.amt)}</span></div>`).join('')}</div></details>`;
   }).join('')||'<p class="sub">Nothing here.</p>';
 }
-const payments=()=>DATA.rows.filter(r=>r.type==='repay').sort(newest).map(r=>`<div class="line ${r.void?'void':''}"><span class="mid">${esc(r.what||METHOD[r.method]+' payment')}${tags(r)}<span class="sub">${day(r.date)} · ${METHOD[r.method]}</span>${notes(r)}</span><span class="v green">-${money(r.amt)}</span></div>`).join('')||'<p class="sub">No payments yet.</p>';
+const payments=()=>DATA.rows.filter(r=>r.type==='repay').sort(newest).map(r=>`<div class="line ${r.void?'void':''}"><span class="mid">${esc(r.what||METHOD[r.method]+' payment')}${tags(r)}<span class="sub">${day(r.date)} · ${METHOD[r.method]}${r.loanId?' · toward '+esc(DATA.rows.find(x=>x.id===r.loanId)?.what||'loan'):''}</span>${notes(r)}</span><span class="v green">-${money(r.amt)}</span></div>`).join('')||'<p class="sub">No payments yet.</p>';
 const bars=(title,pairs)=>{const top=Math.max(1,...pairs.map(p=>p[1]));return`<section class="panel"><h2>${title}</h2>${pairs.map(([n,v])=>`<div class="row"><span>${esc(n)}</span><span>${money(v)}</span><span class="bar"><i style="width:${v/top*100}%"></i></span></div>`).join('')}</section>`};
 const by=(list,key)=>Object.entries(list.reduce((o,r)=>(o[key(r)]=(o[key(r)]||0)+r.amt,o),{})).sort((a,b)=>b[1]-a[1]);
+function loanCards(){
+  const now=new Date().toLocaleDateString('en-CA');
+  return DATA.rows.filter(t=>t.loan&&!t.void).map(L=>{const i=loanInfo(DATA.rows,L,now), owed=L.amt+i.interest;
+    return`<section class="panel"><span class="sub">Special loan · ${L.loan.rate}% a week</span><div class="between"><h2>${esc(L.what)}</h2><h2>${money(i.left)}</h2></div>
+     <div class="row" style="margin-top:0"><span class="bar"><i style="width:${Math.max(0,Math.min(100,i.paid/owed*100))}%"></i></span></div>
+     <p class="sub" style="margin-top:8px">${money(L.amt)} borrowed ${day(L.date)} · ${money(i.interest)} interest · ${money(i.paid)} paid</p>
+     <p style="margin-top:8px"><b>${i.left>0?money(i.fee)+' more interest on '+day(i.next)+' unless you pay first':'Paid off'}</b></p></section>`}).join('');
+}
 function terms(){
   const now=new Date(), m=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0');
   const start=m<TERMS_FROM?TERMS_FROM:m, c=monthCheck(DATA.rows,start), name=new Date(start+'-15T12:00:00').toLocaleDateString('en-US',{month:'long'});
@@ -94,7 +110,9 @@ function terms(){
    <p style="margin-top:10px">No interest is added if, during that month, you did <b>either</b> of these:</p>
    <ul style="margin:10px 0 0 18px;line-height:1.6"><li>Paid at least <b>$50.00</b> in total (cash, virtual and chore credit all count)</li><li>Brought your balance down by at least <b>$20.00</b> (what you paid minus new charges)</li></ul>
    <p class="sub" style="margin-top:12px">Example: if you still owed $100.00 and met neither, $5.00 is added.</p>
-   <p class="sub" style="margin-top:8px">These terms start with December 2026.</p></section>`;
+   <p class="sub" style="margin-top:8px">These terms start with December 2026.</p></section>
+  <section class="panel"><h2>Special loans</h2><p>A special loan has its own weekly interest, shown on the loan. The first week is free unless the loan says otherwise. After that, at the end of each week, interest is added on <b>everything still unpaid</b>, including earlier interest.</p>
+   <p class="sub" style="margin-top:10px">Special loans are separate: the 5% rule doesn’t apply to them, and paying one doesn’t count toward the $50 or $20.</p></section>`;
 }
 function render(){
   const live=DATA.rows.filter(r=>!r.void);
@@ -104,6 +122,7 @@ function render(){
   document.getElementById('app').innerHTML=`
   <div class="hero"><small>${owes<0?'You’re ahead by':'You owe'}</small><div class="big">${money(Math.abs(owes))}</div><div class="meter"><i style="width:${pct}%"></i></div><div class="between"><small>${pct.toFixed(1)}% paid off</small><small>Updated ${day(DATA.updated)}</small></div></div>
   <div class="stats"><div class="stat"><span class="sub">Total charged</span><b>${money(charged)}</b></div><div class="stat"><span class="sub">Total paid</span><b class="green">${money(back)}</b></div></div>
+  ${loanCards()}
   <div class="seg">${[['debt','Charges'],['pay','Payments'],['sum','Breakdown'],['terms','Terms']].map(([k,n])=>`<button data-t="${k}" class="${tab===k?'on':''}">${n}</button>`).join('')}</div>
   ${tab==='terms'?terms():tab==='sum'?bars('Where it came from',by(debts,r=>r.what))+bars('How you’ve paid',by(paid,r=>METHOD[r.method])):`<section class="panel">${tab==='debt'?charges():payments()}</section>`}`;
 }

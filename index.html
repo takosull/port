@@ -325,7 +325,7 @@ function history(limit,acct){
   return L.slice(0,limit||L.length).map(t=>`<div class="entry" id="e${t.id}">${row(t,acct)}${page==='activity'&&openId===t.id?editor(t):''}</div>`).join('');
 }
 function startEdit(t){
-  if(t.gus){D.am={amt:(t.amt/100).toFixed(2),what:t.what||'',item:t.item||'',method:t.method,acct:Object.keys(t.d)[0]||'',date:t.date,note:t.note||'',why:''};return}
+  if(t.gus){D.am={toward:t.loanId?String(t.loanId):'',rate:String(t.loan?.rate??''),grace:String(t.loan?.grace??''),amt:(t.amt/100).toFixed(2),what:t.what||'',item:t.item||'',method:t.method,acct:Object.keys(t.d)[0]||'',date:t.date,note:t.note||'',why:''};return}
   const c=v=>(v/100).toFixed(2), keys=Object.keys(t.d);
   const total=Math.abs(t.type==='transfer'?Math.max(...Object.values(t.d)):sum(Object.values(t.d)));
   D.am={amt:c(total),tips:(t.tips||[]).map(c).join(' '),acct:keys[0],from:keys.find(k=>t.d[k]<0),to:keys.find(k=>t.d[k]>0),
@@ -478,7 +478,7 @@ const TERMS_FROM='2026-12';
 const nextMonth=m=>{const[y,n]=m.split('-').map(Number);return n===12?(y+1)+'-01':y+'-'+String(n+1).padStart(2,'0')};
 // how month m went: interest is waived by $50 paid in total, or a balance brought down $20 (payments minus new charges)
 function monthCheck(rows,m){
-  const L=rows.filter(t=>!t.void), add=a=>a.reduce((x,t)=>x+t.amt,0);
+  const L=rows.filter(t=>!t.void&&!t.loan&&!t.loanId), add=a=>a.reduce((x,t)=>x+t.amt,0);
   const paid=add(L.filter(t=>t.type==='repay'&&t.date.slice(0,7)===m));
   const charged=add(L.filter(t=>t.type==='debt'&&t.date.slice(0,7)===m&&!/interest/i.test(t.what||'')));
   const upTo=L.filter(t=>t.date.slice(0,7)<=m), owes=add(upTo.filter(t=>t.type==='debt'))-add(upTo.filter(t=>t.type==='repay'));
@@ -486,8 +486,36 @@ function monthCheck(rows,m){
   return{paid,net:paid-charged,owes,met,fee:met||owes<=0?0:Math.round(owes*.05)};
 }
 // adds last month's interest; follows late-logged payments until you amend or void the entry yourself
-function accrue(){
+// special loans: weekly interest on the whole unpaid balance, kept apart from the regular tab
+const addDays=(d,n)=>new Date(Date.parse(d+'T00:00:00Z')+n*864e5).toISOString().slice(0,10);
+function loanInfo(rows,L,now){
+  const mine=rows.filter(t=>!t.void&&t.loanId===L.id), add=k=>mine.filter(t=>t.type===k).reduce((x,t)=>x+t.amt,0);
+  const interest=add('debt'), paid=add('repay'), left=L.amt+interest-paid;
+  let k=1; while(addDays(L.date,7*k)<=now)k++; k=Math.max(k,L.loan.grace+1);
+  return{interest,paid,left,next:addDays(L.date,7*k),fee:left>0?Math.round(left*L.loan.rate/100):0};
+}
+function accrueLoans(){
   let changed=false;
+  for(const L of S.tx.filter(t=>t.loan)){
+    const paidBefore=day=>sum(S.tx.filter(t=>!t.void&&t.type==='repay'&&t.loanId===L.id&&t.date<day).map(t=>t.amt));
+    const seen=new Set(); let interest=0;
+    for(let k=1;k<1000&&addDays(L.date,7*k)<=today();k++){
+      const day=addDays(L.date,7*k), id=L.id*1000+k, x=S.tx.find(t=>t.id===id), owe=L.amt+interest-paidBefore(day);
+      const fee=!L.void&&k>L.loan.grace&&owe>0?Math.round(owe*L.loan.rate/100):0, what=L.what+' interest (week '+k+')';
+      seen.add(id);
+      if(x&&(x.log||(x.void&&!x.void.auto))){interest+=x.void?0:x.amt;continue} // you changed it, so it stays as you left it
+      interest+=fee;
+      if(!x){if(fee){S.tx.push({id,date:day,type:'debt',gus:true,loanId:L.id,amt:fee,what,item:'',note:'',d:{}});changed=true}}
+      else if(!fee){if(!x.void){x.void={at:today(),note:'Nothing was owed for that week',auto:true};changed=true}}
+      else if(x.void||x.amt!==fee||x.date!==day||x.what!==what){Object.assign(x,{amt:fee,date:day,what});delete x.void;changed=true}
+    }
+    // weeks that no longer exist after the loan's date was changed
+    for(const x of S.tx)if(x.type==='debt'&&x.loanId===L.id&&!seen.has(x.id)&&!x.void&&!x.log){x.void={at:today(),note:'Loan date changed',auto:true};changed=true}
+  }
+  return changed;
+}
+function accrue(){
+  let changed=accrueLoans();
   for(let m=TERMS_FROM;m<today().slice(0,7);m=nextMonth(m)){
     const id=500000000+Number(m.replace('-','')), {fee}=monthCheck(S.tx.filter(t=>t.gus),m), x=S.tx.find(t=>t.id===id);
     if(!x){
@@ -505,31 +533,41 @@ const gusName=t=>t.type==='debt'?(t.what||'Debt'):(t.what||METHOD[t.method]+' pa
 function gusRow(t){
   return`<div class="entry" id="g${t.id}"><button class="tx ${t.void?'voided':''}" data-a="row" data-v="${t.id}" aria-expanded="${openId===t.id}">
   <span class="mid"><span class="strike">${esc(gusName(t))}</span>${t.void?'<span class="tag bad">Voided</span>':t.log?'<span class="tag">Amended</span>':''}
-  <span class="sub">${nice(t.date)}${t.type==='repay'?' · '+METHOD[t.method]:t.item?' · '+esc(t.item):''}</span>${t.note?`<span class="sub">“${esc(t.note)}”</span>`:''}${t.void&&t.void.note?`<span class="sub bad">Void: ${esc(t.void.note)}</span>`:''}</span>
+  <span class="sub">${nice(t.date)}${t.type==='repay'?' · '+METHOD[t.method]+(t.loanId?' · toward '+esc(S.tx.find(x=>x.id===t.loanId)?.what||'loan'):''):t.loan?' · Special loan, '+t.loan.rate+'% a week':t.item?' · '+esc(t.item):''}</span>${t.note?`<span class="sub">“${esc(t.note)}”</span>`:''}${t.void&&t.void.note?`<span class="sub bad">Void: ${esc(t.void.note)}</span>`:''}</span>
   <span class="v strike ${t.type==='repay'?'pos':''}">${t.type==='repay'?'-':''}${money(t.amt)}</span></button>${openId===t.id?editor(t):''}</div>`;
 }
+const loans=()=>S.tx.filter(t=>t.loan&&!t.void);
+const openLoans=()=>loans().filter(L=>loanInfo(S.tx,L,today()).left>0);
+const towardOptions=v=>`<option value="">Regular tab</option>`+loans().filter(L=>String(L.id)===String(v)||loanInfo(S.tx,L,today()).left>0).map(L=>`<option value="${L.id}" ${String(L.id)===String(v)?'selected':''}>${esc(L.what)} (${money(loanInfo(S.tx,L,today()).left)} left)</option>`).join('');
+function loanPanel(){
+  if(!loans().length)return'';
+  return panel('Special loans',loans().map(L=>{const i=loanInfo(S.tx,L,today());
+    return`<div class="between"><b>${esc(L.what)}</b><b>${money(i.left)}</b></div><div class="sub" style="margin-bottom:12px">${money(L.amt)} borrowed · ${money(i.interest)} interest · ${money(i.paid)} paid<br>${i.left>0?money(i.fee)+' interest on '+nice(i.next)+' unless he pays first':'Paid off'}</div>`}).join(''));
+}
 const methodSeg=(k,v)=>`<div class="seg" style="margin:0">${Object.entries(METHOD).map(([m,n])=>`<button data-a="${k}" data-v="${m}" class="${v===m?'on':''}">${n}</button>`).join('')}</div>`;
-const freshGus=()=>({mode:'repay',method:'cash',acct:null,amt:'',what:'',item:'',date:today(),note:''});
+const freshGus=()=>({mode:'repay',method:'cash',acct:null,toward:'',rate:'20',grace:'1',amt:'',what:'',item:'',date:today(),note:''});
 let gusShow='debt';
 function gusPage(){
   D.g=D.g||freshGus();const f=D.g,T=gusTotals(),pct=T.charged?clamp(T.paid/T.charged*100,0,100):0,pay=f.mode==='repay';
   const acct=f.acct??AUTO[f.method];
-  const form=`<div class="seg">${[['repay','He paid'],['debt','Add debt']].map(([k,n])=>`<button data-a="gmode" data-v="${k}" class="${f.mode===k?'on':''}">${n}</button>`).join('')}</div>
+  const form=`<div class="seg">${[['repay','He paid'],['debt','Add debt'],['loan','Special loan']].map(([k,n])=>`<button data-a="gmode" data-v="${k}" class="${f.mode===k?'on':''}">${n}</button>`).join('')}</div>
    ${pay?methodSeg('gmethod',f.method):''}<div class="gap">${field('g.amt','',num,'amount')}</div>
    <div class="gap">${field('g.what',pay?(f.method==='credit'?'What did he do?':'What for?'):'Where / what')}</div>
-   ${pay?'':`<div class="gap">${field('g.item','Items')}</div>`}
+   ${f.mode==='debt'?`<div class="gap">${field('g.item','Items')}</div>`:''}
+   ${f.mode==='loan'?`<div class="two gap">${field('g.rate','Interest each week (%)','inputmode="decimal"')}${field('g.grace','Free weeks','inputmode="numeric"')}</div>`:''}
+   ${pay&&openLoans().length?`<div class="gap"><label>Toward</label><select data-k="g.toward">${towardOptions(f.toward)}</select></div>`:''}
    ${pay&&f.method!=='credit'?`<div class="gap"><label>Deposit to</label><select data-k="g.acct">${acct?'':'<option value="" selected disabled>Choose account</option>'}${options(acct)}<option value="none" ${acct==='none'?'selected':''}>Not deposited</option></select></div>`:''}
    <div class="two gap">${field('g.date','Date','type="date"')}${field('g.note','Note')}</div>
-   <button class="main" data-a="gadd">${pay?'Log payment':'Add debt'}</button>`;
+   <button class="main" data-a="gadd">${pay?'Log payment':f.mode==='loan'?'Add special loan':'Add debt'}</button>`;
   const list=gusRows().filter(t=>t.type===gusShow).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
   return panel('Gustavo owes you',`<div class="pct">${money(T.owes)}</div><div class="meter tall"><i style="width:${pct}%"></i></div><div class="between sub"><span>${money(T.paid)} paid</span><span>${money(T.charged)} charged</span></div>`,'gushero')
-   +panel('',form)
+   +loanPanel()+panel('',form)
    +panel('',`<div class="seg">${[['debt','Charges'],['repay','Payments']].map(([k,n])=>`<button data-a="gshow" data-v="${k}" class="${gusShow===k?'on':''}">${n}</button>`).join('')}</div>${list.map(gusRow).join('')||'<p class="sub">Nothing yet.</p>'}`);
 }
 function gusEditor(t){
   const before=(t.log||[]).map(l=>`<div class="sub">Before ${l.at.slice(5).replace('-','/')}: ${esc(summary(l.was))}</div>`).join('');
   const dep=t.type==='repay'&&D.am.method!=='credit';
-  return`<div class="edit">${t.type==='repay'?methodSeg('ammethod',D.am.method):''}${field('am.amt','Amount',num)}${field('am.what',t.type==='debt'?'Where / what':'What for?')}${t.type==='debt'?field('am.item','Items'):''}
+  return`<div class="edit">${t.type==='repay'?methodSeg('ammethod',D.am.method):''}${field('am.amt','Amount',num)}${field('am.what',t.type==='debt'?'Where / what':'What for?')}${t.type==='debt'&&!t.loan&&!t.loanId?field('am.item','Items'):''}${t.loan?`<div class="two">${field('am.rate','Interest each week (%)','inputmode="decimal"')}${field('am.grace','Free weeks','inputmode="numeric"')}</div>`:''}${t.type==='repay'&&loans().length?`<div><label>Toward</label><select data-k="am.toward">${towardOptions(D.am.toward)}</select></div>`:''}
    ${dep?`<div><label>Deposited to</label><select data-k="am.acct"><option value="">Not deposited</option>${options(D.am.acct)}</select></div>`:''}
    ${field('am.date','Date','type="date"')}${field('am.note','Note')}<button class="main" data-a="gamend">Save changes</button><button class="danger gap" data-a="askvoid">Void entry</button>${before}</div>`;
 }
@@ -627,7 +665,7 @@ function addTips(){
   live();
 }
 let uid=0;
-const nextId=()=>uid=Math.max(Date.now(),uid+1,...S.tx.map(t=>t.id+1));
+const nextId=()=>uid=Math.max(Date.now(),uid+1,...S.tx.map(t=>t.id+1).filter(i=>i<1e14));
 function add(t,msg){S.tx.push({id:nextId(),date:today(),...t});D.set={};save();render();toast(msg)}
 function report(){
   const L=[...S.tx].sort((a,b)=>a.date.localeCompare(b.date)||a.id-b.id);
@@ -679,7 +717,9 @@ const ACT={
   askvoid:()=>{voiding=true;render()},
   cancelvoid:()=>{voiding=false;render()},
   dovoid:()=>{
-    const t=current(),note=D.am.why.trim();t.void={at:today(),note};
+    const t=current(),note=D.am.why.trim();
+    if(t.loan&&active().some(x=>x.type==='repay'&&x.loanId===t.id))return toast('Move or void the payments on this loan first.');
+    t.void={at:today(),note};
     for(const x of linked(t))if(!x.void)x.void={at:today(),note,auto:true};
     openId=null;commit('Voided');
   },
@@ -761,16 +801,27 @@ const ACT={
     const f=D.g,amt=cents(f.amt),pay=f.mode==='repay';
     if(amt<=0)return toast('Enter an amount.');
     if(!pay&&!f.what.trim())return toast('Say what it was.');
-    const t={type:f.mode,gus:true,date:f.date||today(),amt,what:f.what.trim(),note:f.note.trim(),d:{}};
+    const t={type:pay?'repay':'debt',gus:true,date:f.date||today(),amt,what:f.what.trim(),note:f.note.trim(),d:{}};
+    if(f.mode==='loan'){
+      const rate=parseFloat(f.rate),grace=Math.round(parseFloat(f.grace));
+      if(!(rate>0)||!(grace>=0))return toast('Check the interest and free weeks.');
+      t.loan={rate,grace};
+    }
+    if(pay&&f.toward){
+      const L=loans().find(x=>String(x.id)===f.toward);
+      if(L){const left=loanInfo(S.tx,L,today()).left;if(amt>left)return toast(`Only ${money(left)} left on ${L.what}.`);t.loanId=L.id}
+    }
     if(pay){t.method=f.method;if(f.method!=='credit'){const to=f.acct??AUTO[f.method];if(!to)return toast('Choose where it went.');if(to!=='none')t.d={[to]:amt}}}else t.item=f.item.trim();
-    D.g={...freshGus(),mode:f.mode,method:f.method};gusShow=f.mode;add(t,pay?`Logged ${money(amt)} from Gustavo`:`Added ${money(amt)} to his tab`);
+    D.g={...freshGus(),mode:f.mode,method:f.method};gusShow=t.type;add(t,pay?`Logged ${money(amt)} from Gustavo`:f.mode==='loan'?'Special loan added':`Added ${money(amt)} to his tab`);
   },
   ammethod:v=>{D.am.method=v;D.am.acct=v==='credit'?'':AUTO[v];render()},
   gamend:()=>{
     const t=current(),m=D.am,amt=cents(m.amt);
     if(amt<=0)return toast('Enter an amount.');
     const next={amt,date:m.date||t.date,what:m.what.trim(),note:m.note.trim(),d:{}};
-    if(t.type==='debt')next.item=m.item.trim();
+    if(t.loan)next.loan={rate:parseFloat(m.rate)>0?parseFloat(m.rate):t.loan.rate,grace:Math.max(0,Math.round(parseFloat(m.grace))||0)};
+    if(t.type==='repay'&&(m.toward||t.loanId))next.loanId=m.toward?Number(m.toward):0;
+    if(t.type==='debt'){if(!t.loan&&!t.loanId)next.item=m.item.trim()}
     else{next.method=m.method;if(m.method!=='credit'&&m.acct)next.d={[m.acct]:amt}}
     if(Object.keys(next).every(k=>JSON.stringify(next[k])===JSON.stringify(t[k]??''))){openId=null;return render()}
     const{log,...was}=t;(t.log=log||[]).push({at:today(),was:JSON.parse(JSON.stringify(was))});
@@ -885,7 +936,7 @@ let ready=false, fresh=false, known=new Map(), knownSet={}, lastShare=null, stop
 const clean=v=>JSON.parse(JSON.stringify(v));
 const settings=()=>{const{tx,seeded,gusSeeded,...rest}=S;return clean(rest)};
 // only what Gustavo should see: no account names or balances
-const shareRows=()=>gusRows().map(t=>({id:t.id,date:t.date,type:t.type,amt:t.amt,what:t.what||'',item:t.item||'',method:t.method||'',note:t.note||'',void:!!t.void,voidNote:t.void?.note||'',amended:!!t.log}));
+const shareRows=()=>gusRows().map(t=>({id:t.id,date:t.date,type:t.type,amt:t.amt,what:t.what||'',item:t.item||'',method:t.method||'',note:t.note||'',void:!!t.void,voidNote:t.void?.note||'',amended:!!t.log,...(t.loan?{loan:t.loan}:{}),...(t.loanId?{loanId:t.loanId}:{})}));
 
 function commit(ops){
   for(let i=0;i<ops.length;i+=400){const b=writeBatch(db);ops.slice(i,i+400).forEach(f=>f(b));b.commit().catch(bad)}
