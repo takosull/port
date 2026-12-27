@@ -351,11 +351,14 @@ const tile=(label,value,extra='',cls='')=>`<div class="stat"><span class="sub">$
 const bar=p=>`<div class="meter"><i style="width:${clamp(p,0,100)}%"></i></div>`;
 
 /* ---------- goal tracker ---------- */
-function pace(){ // net money into savings per week, over up to the last 8 weeks
-  const L=active().filter(t=>t.type!=='adjust'&&t.d.sav);
-  if(!L.length)return 0;
-  const first=L.map(t=>t.date).sort()[0], span=clamp(-daysTo(first),7,84), since=iso(toMs(today())-span*DAY);
-  return Math.round(sum(L.filter(t=>t.date>=since).map(t=>t.d.sav))/(span/7));
+function pace(){ // average into savings per week, counted from the week tracking really started (8 weeks at most)
+  const START_WEEK='2026-12-21', cur=monday(today());
+  const L=active().filter(t=>t.type!=='adjust'&&t.d.sav&&t.date>=START_WEEK);
+  // this week only counts once something has gone in, so a new week doesn't drag the average down
+  const now=L.some(t=>t.date>=cur)?1:0, n=Math.min(8,Math.round((toMs(cur)-toMs(START_WEEK))/DAY/7)+now);
+  if(n<1)return 0;
+  const since=iso(toMs(cur)-(n-now)*7*DAY);
+  return Math.round(sum(L.filter(t=>t.date>=since).map(t=>t.d.sav))/n);
 }
 const best=()=>Math.max(S.goal,(S.downBest||0)+(S.extraBest||0));
 function level(name,amt,down,extra,rate){
@@ -376,7 +379,7 @@ function goalPage(){
     const expected=Math.round(plan.base+(g-plan.base)*clamp(-daysTo(plan.from)/total,0,1)), diff=s-expected;
     const wk=sum(active().filter(t=>t.type!=='adjust'&&t.date>=monday(today())).map(t=>t.d.sav||0));
     body=days<=0?`<div class="verdict badv">Target date passed · ${money(left)} short</div>`:
-    `<div class="verdict ${diff<0?'badv':'good'}">${diff<0?money(-diff)+' behind':diff>0?money(diff)+' ahead':'On track'}</div>
+    `<div class="verdict ${diff<0||rate<weekly?'badv':'good'}">${diff<0?money(-diff)+' behind':rate<weekly?'Behind pace · '+money(weekly-rate)+' a week short':diff>0?money(diff)+' ahead':'On track'}</div>
      <div class="stats">${tile('Save every week',money(weekly))}${tile('Save every month',money(Math.min(left,Math.ceil(weekly*52/12))))}
      ${tile('Days left',days.toLocaleString('en-US'),nice(S.goalDate,{month:'short',day:'numeric',year:'numeric'}))}${tile('Saved this week',money(wk),'need '+money(weekly),wk>=weekly?'pos':'')}</div>`;
   }
